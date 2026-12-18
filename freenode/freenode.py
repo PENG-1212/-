@@ -14,6 +14,8 @@
     python3 freenode.py --test          # 额外做 TCP 连通性测试, 过滤不可用节点
     python3 freenode.py --no-fetch      # 只用 output/nodes.txt 重新生成订阅(不联网)
     python3 freenode.py --limit 80      # 最多保留 80 个节点
+    python3 freenode.py --serve         # 启动 HTTP 订阅服务, 手机同局域网扫码直连
+    python3 freenode.py --serve --port 8888
 """
 
 import argparse
@@ -541,50 +543,38 @@ def write_file(path, content):
         f.write(content)
 
 
-def main():
-    ap = argparse.ArgumentParser(description="免费节点聚合工具")
-    ap.add_argument("--test", action="store_true", help="TCP 连通性测试, 过滤不可用节点")
-    ap.add_argument("--no-fetch", action="store_true", help="不联网, 复用 output/nodes.txt")
-    ap.add_argument("--limit", type=int, default=0, help="最多保留的节点数 (0=不限)")
-    ap.add_argument("--out", default="output", help="输出目录")
-    args = ap.parse_args()
-
-    outdir = args.out
+# ---------------------------------------------------------------------------
+# 生成 (一次性模式 与 --serve 刷新 共用)
+# ---------------------------------------------------------------------------
+def generate(outdir, no_fetch=False, limit=0, do_test=False):
+    """抓取→解析→去重→限量→测试→写出三格式. 返回节点数 (0 表示无可用节点)."""
     import os
     os.makedirs(outdir, exist_ok=True)
 
-    if args.no_fetch:
+    if no_fetch:
         try:
             with open(os.path.join(outdir, "nodes.txt"), encoding="utf-8") as f:
                 links = [l.strip() for l in f if l.strip().startswith(SCHEMES)]
             print(f"从本地 nodes.txt 读取 {len(links)} 条链接")
         except FileNotFoundError:
-            sys.exit("未找到 output/nodes.txt, 请去掉 --no-fetch 先抓取一次")
-    else:
+            print("未找到 nodes.txt, 改为联网抓取")
+            no_fetch = False
+    if not no_fetch:
         links = fetch_all()
-        # 保存原始链接, 方便后续 --no-fetch 复用
         write_file(os.path.join(outdir, "nodes.txt"), "\n".join(links) + "\n")
         print(f"\n共抓取 {len(links)} 条原始链接 (已存 nodes.txt)")
 
-    # 解析
-    nodes = []
-    for lk in links:
-        n = parse_node(lk)
-        if n:
-            nodes.append(n)
+    nodes = [n for n in (parse_node(lk) for lk in links) if n]
     print(f"成功解析 {len(nodes)} 个节点")
 
-    # 去重
     nodes = dedup_and_name(nodes)
     print(f"去重后 {len(nodes)} 个节点")
 
-    # 先限量再测试, 避免对超大列表做无谓的连通性检测
-    if args.limit and len(nodes) > args.limit:
-        nodes = nodes[:args.limit]
+    if limit and len(nodes) > limit:
+        nodes = nodes[:limit]
         print(f"按 --limit 截取为 {len(nodes)} 个")
 
-    # 连通性测试
-    if args.test:
+    if do_test:
         print("进行 TCP 连通性测试 (每个 3s) ...")
         ok = []
         for i, n in enumerate(nodes, 1):
@@ -597,15 +587,251 @@ def main():
         nodes = ok
 
     if not nodes:
-        sys.exit("没有可用节点, 退出")
+        return 0
 
-    # 输出三种格式
     write_file(os.path.join(outdir, "clash.yaml"), to_clash(nodes))
     write_file(os.path.join(outdir, "v2ray.txt"), to_v2ray_base64(nodes))
     write_file(os.path.join(outdir, "singbox.json"), to_singbox(nodes))
+    print(f"已写出 {len(nodes)} 个节点 -> clash.yaml / v2ray.txt / singbox.json")
+    return len(nodes)
+
+
+# ---------------------------------------------------------------------------
+# 本地 HTTP 订阅服务 (手机直连: 扫码导入 / 一键刷新)
+# ---------------------------------------------------------------------------
+def get_lan_ips():
+    """返回本机局域网 IPv4 列表 (用于手机访问)."""
+    ips = []
+    try:
+        import subprocess
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3)
+        for ip in out.stdout.split():
+            if ":" not in ip:
+                ips.append(ip)
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip not in ips:
+            ips.insert(0, ip)
+    except Exception:
+        pass
+    return ips or ["127.0.0.1"]
+
+
+def make_qr_png_b64(data):
+    """生成二维码 PNG 的 base64 字符串, 无 qrcode 库时返回 None。"""
+    try:
+        import qrcode
+        import io
+        qr = qrcode.QRCode(border=2, box_size=6)
+        qr.add_data(data)
+        qr.make(fit=True)
+        buf = io.BytesIO()
+        qr.make_image().save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        return None
+
+
+HOMEPAGE_TPL = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>免费节点订阅</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:20px;}
+h1{font-size:20px;text-align:center;}
+.sub{text-align:center;color:#94a3b8;font-size:13px;margin-bottom:16px;}
+.cards{display:flex;flex-wrap:wrap;justify-content:center;gap:16px;max-width:900px;margin:0 auto;}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;width:260px;text-align:center;}
+.t{font-weight:600;font-size:15px;color:#38bdf8;}
+.client{font-size:12px;color:#64748b;margin:4px 0 10px;}
+.url{width:100%;box-sizing:border-box;background:#0f172a;border:1px solid #334155;color:#a5b4fc;border-radius:6px;padding:6px 8px;font-size:11px;}
+.qr{width:150px;height:150px;margin:12px auto 6px;display:block;background:#fff;padding:6px;border-radius:8px;}
+.noqr{color:#475569;font-size:12px;margin:40px 0;}
+.hint{font-size:11px;color:#64748b;}
+.refresh{text-align:center;margin:24px auto;max-width:900px;}
+a.btn{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:8px 16px;border-radius:8px;font-size:14px;}
+.ips{text-align:center;color:#64748b;font-size:12px;margin-top:8px;}
+</style></head><body>
+<h1>📡 免费节点订阅</h1>
+<div class="sub" id="status">节点数: __COUNT__ | <a href="/refresh" class="btn">🔄 立即刷新</a></div>
+<div class="cards">__ROWS__</div>
+<div class="refresh">
+  <div class="ips">本机局域网地址: __IPS__ : __PORT__</div>
+  <div class="ips" style="margin-top:8px">手机和电脑需在同一 Wi-Fi / 局域网。手机浏览器打开本页 → 用客户端扫码导入</div>
+</div>
+<script>
+fetch('/status').then(r=>r.json()).then(d=>{
+  var s='节点数: '+d.count+(d.refreshing?' (刷新中…)':'')+' | <a href="/refresh" class="btn">🔄 立即刷新</a>';
+  document.getElementById('status').innerHTML=s;
+});
+</script>
+</body></html>"""
+
+
+def serve(port, outdir, limit=0, do_test=False):
+    """启动 HTTP 订阅服务: /clash /v2ray /singbox /refresh /status /"""
+    import os
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse
+
+    state = {"refreshing": False, "last": 0, "count": 0}
+    refresh_lock = threading.Lock()
+
+    # 首次确保输出存在
+    if not os.path.exists(os.path.join(outdir, "clash.yaml")):
+        print("输出不存在, 先生成一次 ...")
+        state["count"] = generate(outdir, no_fetch=False, limit=limit, do_test=do_test)
+    else:
+        try:
+            data = yaml.safe_load(open(os.path.join(outdir, "clash.yaml"), encoding="utf-8"))
+            state["count"] = len(data.get("proxies", [])) if data else 0
+        except Exception:
+            pass
+
+    def do_refresh():
+        if state["refreshing"]:
+            return
+        with refresh_lock:
+            state["refreshing"] = True
+        try:
+            print("\n[refresh] 重新抓取 ...")
+            state["count"] = generate(outdir, no_fetch=False, limit=limit, do_test=do_test)
+            state["last"] = int(time.time())
+            print(f"[refresh] 完成, {state['count']} 个节点\n")
+        except Exception as e:
+            print(f"[refresh] 失败: {e}")
+        finally:
+            state["refreshing"] = False
+
+    SUBINFO = "upload=0; download=0; total=107374182400; expire=0"
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "FreeNode/1.0"
+
+        def log_message(self, fmt, *a):
+            print(f"  {self.address_string()} {fmt % a}")
+
+        def _send(self, body, ctype, code=200):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("subscription-userinfo", SUBINFO)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read(self, name):
+            try:
+                with open(os.path.join(outdir, name), "rb") as f:
+                    return f.read()
+            except FileNotFoundError:
+                return None
+
+        def do_GET(self):
+            p = urlparse(self.path).path.rstrip("/") or "/"
+            if p in ("/", "/index.html"):
+                self._homepage()
+            elif p == "/clash":
+                b = self._read("clash.yaml")
+                self._send(b, "application/x-yaml; charset=utf-8") if b else \
+                    self._send("clash.yaml 不存在, 请先访问 /refresh".encode(),
+                               "text/plain; charset=utf-8", 404)
+            elif p in ("/v2ray", "/sub"):
+                b = self._read("v2ray.txt")
+                self._send(b, "text/plain; charset=utf-8") if b else \
+                    self._send("v2ray.txt 不存在, 请先访问 /refresh".encode(),
+                               "text/plain; charset=utf-8", 404)
+            elif p == "/singbox":
+                b = self._read("singbox.json")
+                self._send(b, "application/json; charset=utf-8") if b else \
+                    self._send("singbox.json 不存在, 请先访问 /refresh".encode(),
+                               "text/plain; charset=utf-8", 404)
+            elif p == "/refresh":
+                threading.Thread(target=do_refresh, daemon=True).start()
+                self._send(b'{"ok":true,"msg":"refreshing in background"}\n',
+                           "application/json")
+            elif p == "/status":
+                info = {"count": state["count"], "refreshing": state["refreshing"],
+                        "last": state["last"]}
+                self._send((json.dumps(info) + "\n").encode(), "application/json")
+            else:
+                self._send(b"not found\n", "text/plain", 404)
+
+        def _homepage(self):
+            ips = get_lan_ips()
+            base = f"http://{ips[0]}:{port}"
+            rows = ""
+            for label, path, client in [
+                ("Clash / Mihomo", "/clash", "Clash 系 (Clash for Android / Stash / ClashX)"),
+                ("V2Ray base64", "/v2ray", "Shadowrocket / v2rayNG / Qv2ray"),
+                ("sing-box", "/singbox", "sing-box / SFI"),
+            ]:
+                url = base + path
+                qr = make_qr_png_b64(url)
+                qr_html = (f'<img class="qr" src="data:image/png;base64,{qr}"/>'
+                           if qr else '<div class="noqr">二维码库不可用, 点链接复制</div>')
+                rows += ('<div class="card"><div class="t">' + label + '</div>'
+                         '<div class="client">' + client + '</div>'
+                         '<input class="url" readonly value="' + url +
+                         '" onclick="this.select()"/>' + qr_html +
+                         '<div class="hint">客户端扫码导入, 或点链接复制</div></div>')
+            html = (HOMEPAGE_TPL
+                    .replace("__ROWS__", rows)
+                    .replace("__COUNT__", str(state["count"]))
+                    .replace("__IPS__", " / ".join(ips))
+                    .replace("__PORT__", str(port)))
+            self._send(html.encode("utf-8"), "text/html; charset=utf-8")
+
+    ThreadingHTTPServer.allow_reuse_address = True
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    ips = get_lan_ips()
+    print("\n" + "=" * 52, flush=True)
+    print(" 📡 免费节点订阅服务已启动", flush=True)
+    print("=" * 52, flush=True)
+    for ip in ips:
+        print(f"  Clash    : http://{ip}:{port}/clash", flush=True)
+        print(f"  V2Ray    : http://{ip}:{port}/v2ray", flush=True)
+        print(f"  sing-box : http://{ip}:{port}/singbox", flush=True)
+        print(f"  首页/扫码 : http://{ip}:{port}/", flush=True)
+        print("  " + "-" * 46, flush=True)
+    print("  手机浏览器打开「首页」→ 用客户端扫二维码导入", flush=True)
+    print("  浏览器点「🔄 立即刷新」可重新抓取节点", flush=True)
+    print("  Ctrl+C 停止", flush=True)
+    print("=" * 52 + "\n", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止", flush=True)
+        server.shutdown()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="免费节点聚合工具")
+    ap.add_argument("--test", action="store_true", help="TCP 连通性测试, 过滤不可用节点")
+    ap.add_argument("--no-fetch", action="store_true", help="不联网, 复用 output/nodes.txt")
+    ap.add_argument("--limit", type=int, default=0, help="最多保留的节点数 (0=不限)")
+    ap.add_argument("--out", default="output", help="输出目录")
+    ap.add_argument("--serve", action="store_true", help="启动本地 HTTP 订阅服务 (手机直连)")
+    ap.add_argument("--port", type=int, default=8888, help="HTTP 服务端口 (默认 8888)")
+    args = ap.parse_args()
+
+    outdir = args.out
+
+    if args.serve:
+        serve(args.port, outdir, limit=args.limit, do_test=args.test)
+        return
+
+    count = generate(outdir, no_fetch=args.no_fetch, limit=args.limit, do_test=args.test)
+    if not count:
+        sys.exit("没有可用节点, 退出")
 
     print("\n=== 完成 ===")
-    print(f"节点数: {len(nodes)}")
+    print(f"节点数: {count}")
     print(f"  Clash YAML  : {outdir}/clash.yaml")
     print(f"  V2Ray base64: {outdir}/v2ray.txt")
     print(f"  sing-box JSON:{outdir}/singbox.json")
@@ -613,6 +839,7 @@ def main():
     print("  Clash/Mihomo:  导入 clash.yaml  或作为本地文件订阅")
     print("  V2RayN/Qv2ray: 订阅地址填 v2ray.txt 的本地路径, 或把内容贴入 base64 订阅")
     print("  sing-box:      导入 singbox.json")
+    print("\n手机直连可用:  python3 freenode.py --serve")
 
 
 if __name__ == "__main__":
